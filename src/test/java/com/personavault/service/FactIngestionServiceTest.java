@@ -56,12 +56,15 @@ class FactIngestionServiceTest {
     @Mock
     private FactRepository factRepository;
 
+    @Mock
+    private ConflictService conflictService;
+
     private FactIngestionService service;
     private VaultEntity entity;
 
     @BeforeEach
     void setUp() {
-        service = new FactIngestionService(factService, factRepository, CLOCK);
+        service = new FactIngestionService(factService, factRepository, conflictService, CLOCK);
         entity = new VaultEntity();
         ReflectionTestUtils.setField(entity, "id", ENTITY_ID);
         entity.setEntityType("POLICY");
@@ -103,7 +106,7 @@ class FactIngestionServiceTest {
         givenNoExistingFacts();
         when(factService.recordFact(any(Fact.class))).thenAnswer(invocation -> invocation.getArgument(0));
 
-        VaultEntity result = service.recordPolicyFacts(DOC_ID, fullPolicy());
+        VaultEntity result = service.recordPolicyFacts(DOC_ID, fullPolicy(), null, null);
 
         assertSame(entity, result, "should record one typed fact per populated policy field");
         Map<String, Fact> facts = captureRecordedFacts(7);
@@ -167,7 +170,7 @@ class FactIngestionServiceTest {
         sparse.setPolicyNumber("HP-1");
         sparse.setInsurerName("   ");
 
-        service.recordPolicyFacts(DOC_ID, sparse);
+        service.recordPolicyFacts(DOC_ID, sparse, null, null);
 
         Map<String, Fact> facts = captureRecordedFacts(1);
         assertTrue(facts.containsKey("policyNumber"), "should skip fields the extraction left empty");
@@ -182,7 +185,7 @@ class FactIngestionServiceTest {
         givenNoExistingFacts();
         when(factService.recordFact(any(Fact.class))).thenAnswer(invocation -> invocation.getArgument(0));
 
-        service.recordPolicyFacts(42L, new Policy());
+        service.recordPolicyFacts(42L, new Policy(), null, null);
 
         Map<String, Fact> facts = captureRecordedFacts(1);
         assertEquals(
@@ -209,7 +212,7 @@ class FactIngestionServiceTest {
         Policy policy = new Policy();
         policy.setPolicyNumber("HP-1");
 
-        service.recordPolicyFacts(DOC_ID, policy);
+        service.recordPolicyFacts(DOC_ID, policy, null, null);
 
         verify(factService, never()).recordFact(any());
     }
@@ -233,15 +236,15 @@ class FactIngestionServiceTest {
         Policy policy = new Policy();
         policy.setPolicyNumber("HP-1");
 
-        service.recordPolicyFacts(DOC_ID, policy);
+        service.recordPolicyFacts(DOC_ID, policy, null, null);
 
         assertEquals(LocalDate.of(2026, 11, 23), older.getValidTo(), "older fact should be closed yesterday");
         verify(factRepository).save(older);
     }
 
     @Test
-    @DisplayName("should keep the open fact untouched when re-reading the same source")
-    void shouldNotCloseFactFromSameDocument() {
+    @DisplayName("should supersede a stale value when the same document is re-read")
+    void shouldSupersedeWhenSameDocumentReExtractsDifferentValue() {
         Fact existing = new Fact();
         existing.setEntityId(ENTITY_ID);
         existing.setFactKey("policyNumber");
@@ -258,9 +261,86 @@ class FactIngestionServiceTest {
         Policy policy = new Policy();
         policy.setPolicyNumber("HP-1");
 
-        service.recordPolicyFacts(DOC_ID, policy);
+        service.recordPolicyFacts(DOC_ID, policy, null, null);
 
-        assertNull(existing.getValidTo(), "a fact from the same document must not be closed");
-        verify(factRepository, never()).save(any());
+        assertEquals(
+                LocalDate.of(2026, 11, 23),
+                existing.getValidTo(),
+                "a re-extraction with a different value must close the previous fact");
+        verify(factRepository).save(existing);
+    }
+
+    @Test
+    @DisplayName("should leave a disputed value open for review instead of overwriting it")
+    void shouldQueueConflictInsteadOfSuperseding() {
+        Fact existing = new Fact();
+        existing.setEntityId(ENTITY_ID);
+        existing.setFactKey("policyNumber");
+        existing.setValueType("STRING");
+        existing.setValueText("HP-OLD");
+        existing.setSourceDocId(99L);
+
+        when(factService.findOrCreateEntity("POLICY", "HP-1", "insurance-policy"))
+                .thenReturn(entity);
+        when(factRepository.findByEntityIdAndFactKeyAndValidToIsNull(ENTITY_ID, "policyNumber"))
+                .thenReturn(List.of(existing));
+        when(factService.recordFact(any(Fact.class))).thenAnswer(invocation -> invocation.getArgument(0));
+        when(conflictService.recordConflicts(any(Fact.class), any()))
+                .thenReturn(List.of(new com.personavault.entity.ClaimConflict()));
+
+        Policy policy = new Policy();
+        policy.setPolicyNumber("HP-1");
+
+        service.recordPolicyFacts(DOC_ID, policy, null, null);
+
+        assertNull(existing.getValidTo(), "a disputed value must stay open, not be closed");
+        verify(factRepository, never()).save(existing);
+    }
+
+    @Test
+    @DisplayName("should confirm a value a second document agrees with instead of duplicating it")
+    void shouldConfirmAgreementFromAnotherDocument() {
+        Fact existing = new Fact();
+        existing.setEntityId(ENTITY_ID);
+        existing.setFactKey("policyNumber");
+        existing.setValueType("STRING");
+        existing.setValueText("HP-1");
+        existing.setSourceDocId(99L);
+        existing.setConfidence(new BigDecimal("0.75"));
+
+        when(factService.findOrCreateEntity("POLICY", "HP-1", "insurance-policy"))
+                .thenReturn(entity);
+        when(factRepository.findByEntityIdAndFactKeyAndValidToIsNull(ENTITY_ID, "policyNumber"))
+                .thenReturn(List.of(existing));
+        when(factRepository.save(existing)).thenAnswer(invocation -> invocation.getArgument(0));
+
+        Policy policy = new Policy();
+        policy.setPolicyNumber("HP-1");
+
+        service.recordPolicyFacts(DOC_ID, policy, null, null);
+
+        verify(factService, never()).recordFact(any());
+        assertEquals(0, new BigDecimal("0.78").compareTo(existing.getConfidence()), "confidence should rise");
+        assertNotNull(existing.getLastConfirmedAt(), "confirmation time should be recorded");
+    }
+
+    @Test
+    @DisplayName("should record sum insured and maturity as vault facts")
+    void shouldRecordSumInsuredAndMaturity() {
+        givenEntity();
+        givenNoExistingFacts();
+        when(factService.recordFact(any(Fact.class))).thenAnswer(invocation -> invocation.getArgument(0));
+
+        Policy policy = new Policy();
+        policy.setPolicyNumber("HP-1");
+
+        service.recordPolicyFacts(DOC_ID, policy, new BigDecimal("500000"), LocalDate.of(2030, 3, 14));
+
+        Map<String, Fact> facts = captureRecordedFacts(3);
+        assertEquals("MONEY", facts.get("sumInsured").getValueType(), "sum insured should be money");
+        assertEquals(
+                0, new BigDecimal("500000").compareTo(facts.get("sumInsured").getValueNum()), "sum insured value");
+        assertEquals("DATE", facts.get("maturityDate").getValueType(), "maturity should be a date");
+        assertEquals(LocalDate.of(2030, 3, 14), facts.get("maturityDate").getValueDate(), "maturity value");
     }
 }

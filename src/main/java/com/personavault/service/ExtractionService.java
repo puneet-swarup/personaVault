@@ -62,7 +62,9 @@ public class ExtractionService {
           "effectiveDate": "YYYY-MM-DD" or null,
           "expiryDate": "YYYY-MM-DD" or null,
           "annualPremium": number or null,
-          "premiumFrequency": "ANNUAL" | "SEMI_ANNUAL" | "QUARTERLY" | "MONTHLY" or null
+          "premiumFrequency": "ANNUAL" | "SEMI_ANNUAL" | "QUARTERLY" | "MONTHLY" or null,
+          "sumInsured": number or null,
+          "maturityDate": "YYYY-MM-DD" or null
         }
         """;
 
@@ -107,7 +109,7 @@ public class ExtractionService {
             if (policy != null) {
                 policyRepository.save(policy);
                 log.info("Extraction complete: {} ({})", policy.getPolicyNumber(), policy.getPolicyType());
-                populateVault(documentId, policy);
+                populateVault(documentId, policy, json);
             } else {
                 log.info("Extraction produced no policy data for document {}", documentId);
             }
@@ -132,13 +134,37 @@ public class ExtractionService {
      * @param documentId the source document
      * @param policy the extracted policy
      */
-    private void populateVault(Long documentId, Policy policy) {
+    private void populateVault(Long documentId, Policy policy, String json) {
         try {
-            factIngestionService.recordPolicyFacts(documentId, policy);
+            factIngestionService.recordPolicyFacts(documentId, policy, sumInsuredOf(json), maturityDateOf(json));
             int pages = wikiCompilerService.compileForDocument(documentId);
             log.info("Vault updated for document {}: {} wiki page(s) compiled", documentId, pages);
         } catch (RuntimeException e) {
             log.error("Vault/wiki update failed for document {} (extraction kept): {}", documentId, e.getMessage(), e);
+        }
+    }
+
+    // Sum insured and maturity are vault facts without a legacy Policy column: the
+    // generic fact model (ADR-017) takes them straight from the extraction JSON.
+    private BigDecimal sumInsuredOf(String json) {
+        JsonNode root = parseQuietly(json);
+        return root == null ? null : decimalOrNull(root, "sumInsured");
+    }
+
+    private LocalDate maturityDateOf(String json) {
+        JsonNode root = parseQuietly(json);
+        return root == null ? null : dateOrNull(root, "maturityDate");
+    }
+
+    private JsonNode parseQuietly(String json) {
+        if (json == null || json.isBlank()) {
+            return null;
+        }
+        try {
+            return OBJECT_MAPPER.readTree(stripCodeFences(json.trim()));
+        } catch (Exception e) {
+            log.debug("Could not re-read extraction JSON for extra fields: {}", e.getMessage());
+            return null;
         }
     }
 

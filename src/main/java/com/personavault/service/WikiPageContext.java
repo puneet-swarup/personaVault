@@ -12,11 +12,12 @@ import java.util.Objects;
  * @param slug the page slug, which is also its file name and wikilink target
  * @param title human-readable page title
  * @param markdown the page body, read from disk where possible (disk is canonical)
+ * @param entityId the vault entity the page describes, null for non-entity pages
  */
-public record WikiPageContext(String slug, String title, String markdown) {
+public record WikiPageContext(String slug, String title, String markdown, Long entityId) {
 
     /**
-     * Rejects nulls: a page with no body must never reach the prompt builder.
+     * Rejects nulls for the fields an answer cannot be built without.
      */
     public WikiPageContext {
         Objects.requireNonNull(slug, "slug is required");

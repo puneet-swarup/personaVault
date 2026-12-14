@@ -156,3 +156,44 @@ Run this after `docker compose up -d` + `ollama serve` + `mvn spring-boot:run`.
 3. **Expected:** chip reads "Answered from your documents" — the app degrades to pre-vault
    behaviour rather than failing
 4. Restore: `mv data/wiki.bak data/wiki`
+
+## Phase 3 Tests — Truth Maintenance (ADR-020, ADR-023, ADR-026)
+
+### Test 20: Exact-value answer with no model call
+1. Ask: "When does my HP-2025-00123 policy expire?"
+2. **Expected:** the chip reads "Answered from wiki page: HP-2025-00123" and the answer
+   arrives almost instantly
+3. **Expected:** the answer is one sentence ending in a `[^f:…]` marker, with a confidence
+   percentage and the source file name
+4. **Expected:** the app log shows `Routing: FACT answered without a model (fact N)` and no
+   Ollama request is logged
+
+### Test 21: Contradiction is queued, not overwritten
+1. Upload policy A with premium 24,000 (wait for extraction)
+2. Upload a different document for the same policy number with premium 31,000
+3. **Expected:** `claim_conflict` has one OPEN row for `annualPremium`:
+   ```sql
+   SELECT fact_key, status, fact_a_id, fact_b_id FROM claim_conflict WHERE status='OPEN';
+   ```
+4. **Expected:** both facts still open (`valid_to IS NULL`), both with confidence 0.50
+5. **Expected:** the wiki page has `needsReview: true` and shows both values at 50%
+6. Resolve it: `UPDATE claim_conflict SET status='RESOLVED_A' ...` or call the resolve API
+7. **Expected:** the winning fact is CONFIRMED at 95%, the loser has `valid_to` set and
+   `superseded_by` pointing at the winner
+
+### Test 22: Deleting a document invalidates its facts
+1. Note a fact id and its page (Test 11/12)
+2. Delete that document in the UI
+3. **Expected:** the fact row still exists with `verification_status = 'STALE'` and
+   `last_confirmed_at IS NULL` — history is kept, evidence is not asserted
+4. **Expected:** the wiki page no longer shows that value, and is recompiled with
+   `needsReview: true`; if every fact came from the deleted document, the page says
+   "_No current facts: every source for this entity was deleted._"
+5. **Expected:** any conflict involving the stale fact is `DISMISSED` with note
+   "source document deleted"
+
+### Test 23: Sum insured and maturity are captured
+1. Upload a policy document that states a sum insured and a maturity date
+2. **Expected:** facts `sumInsured` (MONEY, INR) and `maturityDate` (DATE) exist for the entity
+3. Ask "What is my sum insured?" → **Expected:** answered from the fact tier with Indian
+   digit grouping, e.g. "The sum insured for HP-2025-00123 is INR 5,00,000."

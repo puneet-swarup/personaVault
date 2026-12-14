@@ -23,6 +23,7 @@ import com.personavault.dto.ChatRequest;
 import com.personavault.service.AnswerPlan;
 import com.personavault.service.AnswerService;
 import com.personavault.service.AnswerTier;
+import com.personavault.service.FactAnswer;
 import com.personavault.service.WikiPageContext;
 
 import jakarta.validation.Valid;
@@ -32,6 +33,10 @@ import lombok.extern.slf4j.Slf4j;
  * REST controller for streaming chat.
  *
  * <p>Endpoint: {@code POST /api/chat/stream} — accepts a question, returns an SSE stream.
+ *
+ * <p>Three tiers can answer, cheapest first (ADR-016): a stored fact is rendered without a
+ * model at all, a compiled wiki page is handed to the model as its only context, and
+ * document search is the fallback.
  *
  * <p>Two SSE event types are emitted:
  * <ul>
@@ -115,12 +120,22 @@ public class ChatController {
         emitter.onCompletion(() -> log.debug("Chat stream completed"));
 
         AnswerPlan plan = answerService.plan(request.question());
-        if (plan.answersFromWiki()) {
+        if (plan.answersFromFacts()) {
+            streamFromFact(plan, emitter);
+        } else if (plan.answersFromWiki()) {
             streamFromWiki(plan, request.question(), emitter);
         } else {
             streamFromDocuments(request, emitter);
         }
         return emitter;
+    }
+
+    // Tier 2: the value is already stored, cited and scored — no model call at all.
+    private void streamFromFact(AnswerPlan plan, SseEmitter emitter) {
+        FactAnswer answer = plan.templated().orElseThrow();
+        sendCitation(emitter, new ChatCitation(plan.decision().tier().name(), answer.slug(), answer.title()));
+        sendToken(emitter, answer.text());
+        emitter.complete();
     }
 
     // Tier 3: the answer comes from one compiled page, so the prompt carries that page.

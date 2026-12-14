@@ -117,7 +117,7 @@ public class WikiQueryService {
             log.warn("Wiki mirror row '{}' has no file on disk; using the mirrored body", page.getSlug());
             return page.getBodyMarkdown();
         });
-        return new WikiPageContext(page.getSlug(), page.getTitle(), markdown);
+        return new WikiPageContext(page.getSlug(), page.getTitle(), markdown, page.getEntityId());
     }
 
     // Weighted overlap: rare tokens found in the title beat common tokens found anywhere.
