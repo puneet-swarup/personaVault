@@ -1,9 +1,9 @@
 # ADR-023: Answer Intent Routing (Tier Escalation)
 
 ## Status
-Accepted (2026-11-24) — increment 1 implemented: rule-based router, wiki tier execution,
-citation frame in the chat stream. Deferred: the small-LLM classifier (step 2), direct
-fact-table query with templated answers, and answer caching.
+Accepted (2026-12-14) — implemented: rule-based router, fact tier with templated answers,
+wiki tier execution, citation frame in the chat stream. Deferred: the small-LLM classifier
+(step 2) and answer caching.
 
 ## Context
 ADR-016 defines a three-tier truth model and an escalation ladder, but something must decide which tier a given question hits. Today `ChatController` always builds a `QuestionAnswerAdvisor` over the vector store — every question is a Tier 1 RAG query, even when the answer is a single stored fact.
@@ -81,10 +81,20 @@ reason recorded ("no wiki page matched, escalated to document search"). Nothing 
 escalates from RAG up to the vault, so a misclassification can only cost an extra search,
 never a wrong answer.
 
-**Fact tier is the page, for now.** The page's `## Facts` table already carries the exact
-value with its confidence and footnote, so an exact-value question is answered from the page
-rather than from a templated fact query. Direct `fact` queries plus a type-aware renderer
-remain open work.
+**The fact tier renders, it does not generate.** `FactAnswerService` maps the question's
+wording to a fact key (`expiryDate`, `annualPremium`, `sumInsured`, `maturityDate`, ...),
+reads the current fact for the matched entity, and assembles one sentence with its
+confidence and footnote — no model call at all. Below 0.60 confidence the sentence is
+prefixed "Likely:" (ADR-021). Stale facts (ADR-026) are never used. If no fact matches, the
+ladder falls to the wiki page, then to search, so a wrong mapping costs an extra hop rather
+than a wrong answer.
+
+**Cost per question, by tier:**
+| Tier | Work |
+|---|---|
+| FACT | 1 page lookup + 1 fact read + 1 document read |
+| WIKI | 1 page lookup + 1 file read + 1 LLM call |
+| RAG | embed + vector search + 1 LLM call |
 
 **Citation contract.** Every answer sends one `citation` SSE frame before the first token —
 `{"tier":"WIKI","slug":"...","title":"..."}` or `{"tier":"RAG","slug":null,"title":null}` —

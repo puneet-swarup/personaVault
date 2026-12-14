@@ -60,6 +60,9 @@ class WikiCompilerServiceTest {
     @Mock
     private WikiPageRepository wikiPageRepository;
 
+    @Mock
+    private ConflictService conflictService;
+
     @TempDir
     Path tempDir;
 
@@ -76,6 +79,7 @@ class WikiCompilerServiceTest {
                 new WikiPageValidator(),
                 new WikiIndexBuilder(),
                 new WikiFileStore(tempDir),
+                conflictService,
                 CLOCK);
     }
 

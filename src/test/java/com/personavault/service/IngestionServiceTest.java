@@ -28,6 +28,7 @@ import org.springframework.test.util.ReflectionTestUtils;
 
 import com.personavault.entity.Document;
 import com.personavault.repository.DocumentRepository;
+import com.personavault.repository.FactRepository;
 import com.personavault.repository.NotificationRepository;
 import com.personavault.repository.PolicyRepository;
 import com.personavault.service.IngestionService.IngestionException;
@@ -76,6 +77,15 @@ class IngestionServiceTest {
     @Mock
     private ExtractionService extractionService;
 
+    @Mock
+    private FactRepository factRepository;
+
+    @Mock
+    private ConflictService conflictService;
+
+    @Mock
+    private WikiCompilerService wikiCompilerService;
+
     @TempDir
     Path tempStorage;
 
@@ -93,7 +103,10 @@ class IngestionServiceTest {
                 notificationRepository,
                 tempStorage,
                 jdbcTemplate,
-                extractionService);
+                extractionService,
+                factRepository,
+                conflictService,
+                wikiCompilerService);
         validTextFile = new MockMultipartFile(
                 "file",
                 "health_policy_2025.txt",
@@ -276,7 +289,10 @@ class IngestionServiceTest {
                 notificationRepository,
                 badPath,
                 jdbcTemplate,
-                extractionService);
+                extractionService,
+                factRepository,
+                conflictService,
+                wikiCompilerService);
 
         assertThatThrownBy(() -> badService.ingest(validTextFile, "HEALTH_INSURANCE"))
                 .isInstanceOf(IngestionException.class)
@@ -339,5 +355,38 @@ class IngestionServiceTest {
                     .isInstanceOf(IngestionException.class)
                     .hasMessageContaining("not found");
         }
+    }
+
+    @Test
+    @DisplayName("delete should mark the document's facts stale, close disputes and recompile pages")
+    void shouldInvalidateFactsOnDelete() throws Exception {
+        Path testFile = tempStorage.resolve("deadbeef_test.pdf");
+        Files.writeString(testFile, "content");
+
+        Document doc = new Document();
+        doc.setFileName("test.pdf");
+        doc.setStoredPath(testFile.toString());
+        doc.setCategory("HEALTH_INSURANCE");
+        org.springframework.test.util.ReflectionTestUtils.setField(doc, "id", 1L);
+
+        com.personavault.entity.Fact fact = new com.personavault.entity.Fact();
+        org.springframework.test.util.ReflectionTestUtils.setField(fact, "id", 11L);
+        fact.setEntityId(7L);
+        fact.setFactKey("expiryDate");
+        fact.setValueType("DATE");
+        fact.setSourceDocId(1L);
+        fact.setVerificationStatus("EXTRACTED");
+
+        when(documentRepository.findById(1L)).thenReturn(Optional.of(doc));
+        when(documentRepository.save(any(Document.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(factRepository.findBySourceDocId(1L)).thenReturn(java.util.List.of(fact));
+        when(factRepository.save(any(com.personavault.entity.Fact.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        ingestionService.delete(1L);
+
+        assertThat(fact.getVerificationStatus()).isEqualTo("STALE");
+        assertThat(fact.getLastConfirmedAt()).isNull();
+        verify(conflictService).dismissForFacts(java.util.List.of(11L), "source document deleted");
+        verify(wikiCompilerService).compileEntity(7L);
     }
 }

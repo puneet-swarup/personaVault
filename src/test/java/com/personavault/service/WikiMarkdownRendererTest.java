@@ -200,10 +200,9 @@ class WikiMarkdownRendererTest {
     @Test
     @DisplayName("should humanize camelCase fact keys")
     void shouldHumanizeKeys() {
-        assertEquals("Expiry date", WikiMarkdownRenderer.humanize("expiryDate"), "should humanize camelCase fact keys");
-        assertEquals(
-                "Policy number", WikiMarkdownRenderer.humanize("policyNumber"), "should humanize camelCase fact keys");
-        assertEquals("Value", WikiMarkdownRenderer.humanize(null), "should humanize camelCase fact keys");
+        assertEquals("Expiry date", FactFormatter.humanize("expiryDate"), "should humanize camelCase fact keys");
+        assertEquals("Policy number", FactFormatter.humanize("policyNumber"), "should humanize camelCase fact keys");
+        assertEquals("Value", FactFormatter.humanize(null), "should humanize camelCase fact keys");
     }
 
     @Test
@@ -218,5 +217,34 @@ class WikiMarkdownRendererTest {
                 render(List.of(a, b), Map.of(), false),
                 render(List.of(b, a), Map.of(), false),
                 "should be deterministic across repeated renders");
+    }
+
+    @Test
+    @DisplayName("should never render a value whose source was deleted")
+    void shouldExcludeStaleFacts() {
+        Fact live = fact(2L, "insurerName", "STRING");
+        live.setValueText("HDFC Ergo");
+        Fact stale = fact(3L, "expiryDate", "DATE");
+        stale.setValueDate(LocalDate.of(2026, 3, 14));
+        stale.setVerificationStatus("STALE");
+
+        String markdown = render(List.of(live, stale), Map.of(), false);
+
+        assertTrue(markdown.contains("HDFC Ergo"), markdown);
+        assertFalse(markdown.contains("2026-03-14"), "a stale value must not be stated");
+        assertFalse(markdown.contains("[^f:3]"), "a stale fact must not be cited");
+    }
+
+    @Test
+    @DisplayName("should say so when every source for an entity was deleted")
+    void shouldReportLostEvidence() {
+        Fact stale = fact(3L, "expiryDate", "DATE");
+        stale.setValueDate(LocalDate.of(2026, 3, 14));
+        stale.setVerificationStatus("STALE");
+
+        String markdown = render(List.of(stale), Map.of(), true);
+
+        assertTrue(markdown.contains("_No current facts: every source for this entity was deleted._"), markdown);
+        assertTrue(markdown.contains("needsReview: true"), markdown);
     }
 }

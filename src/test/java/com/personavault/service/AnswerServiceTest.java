@@ -25,29 +25,50 @@ import static org.mockito.Mockito.when;
 class AnswerServiceTest {
 
     private static final WikiPageContext PAGE =
-            new WikiPageContext("policy-hp-1", "HP-1", "---\nslug: policy-hp-1\n---\n# HP-1\n");
+            new WikiPageContext("policy-hp-1", "HP-1", "---\nslug: policy-hp-1\n---\n# HP-1\n", 7L);
+
+    private static final FactAnswer FACT_ANSWER = new FactAnswer(
+            "HP-1 expires on 2026-03-14. (95% confidence, from policy.pdf) [^f:43]",
+            "policy-hp-1", "HP-1", "expiryDate", 43L);
 
     @Mock
     private AnswerRouterService router;
 
     @Mock
+    private FactAnswerService factAnswerService;
+
+    @Mock
     private WikiQueryService wikiQueryService;
 
     private AnswerService service() {
-        return new AnswerService(router, wikiQueryService);
+        return new AnswerService(router, factAnswerService, wikiQueryService);
     }
 
     @Test
-    @DisplayName("should answer an exact-value question from the matching page")
-    void shouldAnswerFactIntentFromWikiPage() {
+    @DisplayName("should answer an exact-value question from the fact table without a model")
+    void shouldAnswerFactIntentFromStoredFact() {
         when(router.route(anyString())).thenReturn(new RoutingDecision(AnswerTier.FACT, "exact-value phrasing"));
+        when(factAnswerService.answer(anyString())).thenReturn(Optional.of(FACT_ANSWER));
+
+        AnswerPlan plan = service().plan("When does my policy expire?");
+
+        assertTrue(plan.answersFromFacts(), "a stored fact should answer outright");
+        assertEquals("expiryDate", plan.templated().orElseThrow().factKey(), "wrong fact used");
+        verify(wikiQueryService, never()).findPage(anyString());
+    }
+
+    @Test
+    @DisplayName("should fall through to the wiki page when no stored value matches")
+    void shouldFallThroughToWikiWhenFactMissing() {
+        when(router.route(anyString())).thenReturn(new RoutingDecision(AnswerTier.FACT, "exact-value phrasing"));
+        when(factAnswerService.answer(anyString())).thenReturn(Optional.empty());
         when(wikiQueryService.findPage(anyString())).thenReturn(Optional.of(PAGE));
 
         AnswerPlan plan = service().plan("When does my policy expire?");
 
-        assertTrue(plan.answersFromWiki(), "a matching page should be used");
-        assertEquals(AnswerTier.FACT, plan.decision().tier(), "tier should stay FACT");
+        assertTrue(plan.answersFromWiki(), "the page should answer when the fact is missing");
         assertEquals("policy-hp-1", plan.wikiPage().orElseThrow().slug(), "wrong page attached");
+        assertEquals(AnswerTier.FACT, plan.decision().tier(), "tier should stay FACT");
     }
 
     @Test
@@ -60,6 +81,7 @@ class AnswerServiceTest {
 
         assertTrue(plan.answersFromWiki(), "a matching page should be used");
         assertEquals(AnswerTier.WIKI, plan.decision().tier(), "tier should stay WIKI");
+        verify(factAnswerService, never()).answer(anyString());
     }
 
     @Test
@@ -78,12 +100,14 @@ class AnswerServiceTest {
 
     @Test
     @DisplayName("should not touch the vault at all when the router says RAG")
-    void shouldSkipWikiLookupForRagIntent() {
+    void shouldSkipVaultLookupsForRagIntent() {
         when(router.route(anyString())).thenReturn(new RoutingDecision(AnswerTier.RAG, "no rule matched"));
 
         AnswerPlan plan = service().plan("What are the exclusions in the maternity clause?");
 
         assertFalse(plan.answersFromWiki(), "RAG intent must not use a page");
+        assertFalse(plan.answersFromFacts(), "RAG intent must not use a stored fact");
         verify(wikiQueryService, never()).findPage(anyString());
+        verify(factAnswerService, never()).answer(anyString());
     }
 }

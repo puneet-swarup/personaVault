@@ -9,7 +9,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 import org.springframework.ai.reader.tika.TikaDocumentReader;
@@ -22,7 +25,9 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.multipart.MultipartFile;
 
 import com.personavault.entity.Document;
+import com.personavault.entity.Fact;
 import com.personavault.repository.DocumentRepository;
+import com.personavault.repository.FactRepository;
 import com.personavault.repository.NotificationRepository;
 import com.personavault.repository.PolicyRepository;
 
@@ -54,6 +59,9 @@ public class IngestionService {
     private final NotificationRepository notificationRepository;
     private final JdbcTemplate jdbcTemplate;
     private final ExtractionService extractionService;
+    private final FactRepository factRepository;
+    private final ConflictService conflictService;
+    private final WikiCompilerService wikiCompilerService;
     private final Path storagePath;
 
     /**
@@ -67,6 +75,9 @@ public class IngestionService {
      * @param storagePath        root directory for original files
      * @param jdbcTemplate       jdbcTemplate for vector CRUD
      * @param extractionService  extraction operations
+     * @param factRepository     facts derived from a document, invalidated on delete (ADR-026)
+     * @param conflictService    closes disputes whose evidence is being deleted (ADR-020)
+     * @param wikiCompilerService recompiles the pages a deletion affects (ADR-022)
      */
     public IngestionService(
             TokenTextSplitter textSplitter,
@@ -76,7 +87,10 @@ public class IngestionService {
             NotificationRepository notificationRepository,
             Path storagePath,
             JdbcTemplate jdbcTemplate,
-            ExtractionService extractionService) {
+            ExtractionService extractionService,
+            FactRepository factRepository,
+            ConflictService conflictService,
+            WikiCompilerService wikiCompilerService) {
         this.textSplitter = textSplitter;
         this.vectorStore = vectorStore;
         this.documentRepository = documentRepository;
@@ -85,6 +99,9 @@ public class IngestionService {
         this.storagePath = storagePath;
         this.jdbcTemplate = jdbcTemplate;
         this.extractionService = extractionService;
+        this.factRepository = factRepository;
+        this.conflictService = conflictService;
+        this.wikiCompilerService = wikiCompilerService;
     }
 
     /**
@@ -243,20 +260,60 @@ public class IngestionService {
         // 1. Remove vectors
         deleteVectors(doc);
 
-        // 2. Remove policies
+        // 2. Facts lose their evidence: mark stale, never delete (ADR-026)
+        List<Long> affectedEntities = invalidateFacts(id);
+
+        // 3. Remove policies
         policyRepository.deleteByDocumentId(id);
 
-        // 3. Remove notifications (via policies)
+        // 4. Remove notifications (via policies)
         policyRepository.findByDocumentId(id).forEach(p -> notificationRepository.deleteByPolicyId(p.getId()));
 
-        // 4. Remove file
+        // 5. Remove file
         deleteFile(doc.getStoredPath());
 
-        // 5. Soft-delete
+        // 6. Soft-delete
         doc.setDeletedAt(Instant.now());
         documentRepository.save(doc);
 
+        // 7. Recompile the pages whose facts just went stale
+        for (Long entityId : affectedEntities) {
+            wikiCompilerService.compileEntity(entityId);
+        }
+
         log.info("Deleted document: {} (id={})", doc.getFileName(), id);
+    }
+
+    /**
+     * Marks every fact sourced from a document as stale and closes its disputes.
+     *
+     * <p>Facts are not deleted: history matters, and a page that quietly lost a claim would
+     * be worse than one that visibly shows it lost its evidence (ADR-026). A fact with no
+     * other source cannot back a claim any more, so its confidence is irrelevant — the
+     * {@code STALE} status is what the renderer and the review queue look at.
+     *
+     * @param documentId the document being deleted
+     * @return the entity ids whose pages need recompiling
+     */
+    private List<Long> invalidateFacts(Long documentId) {
+        List<Fact> facts = factRepository.findBySourceDocId(documentId);
+        if (facts.isEmpty()) {
+            return List.of();
+        }
+        List<Long> factIds = new ArrayList<>();
+        Set<Long> entityIds = new LinkedHashSet<>();
+        for (Fact fact : facts) {
+            fact.setVerificationStatus("STALE");
+            fact.setLastConfirmedAt(null);
+            factRepository.save(fact);
+            factIds.add(fact.getId());
+            if (fact.getEntityId() != null) {
+                entityIds.add(fact.getEntityId());
+            }
+        }
+        conflictService.dismissForFacts(factIds, "source document deleted");
+        log.info("Marked {} fact(s) stale for deleted document {}", factIds.size(), documentId);
+        return new ArrayList<>(entityIds);
     }
 
     private void deleteVectors(Document doc) {

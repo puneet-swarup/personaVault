@@ -14,6 +14,7 @@ import java.util.Objects;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import com.personavault.entity.ClaimConflict;
 import com.personavault.entity.Fact;
 import com.personavault.entity.Policy;
 import com.personavault.entity.VaultEntity;
@@ -24,15 +25,16 @@ import lombok.extern.slf4j.Slf4j;
 /**
  * Turns an extracted policy into Tier 2 truth: one entity plus typed facts (ADR-017).
  *
- * <p>Until now the extraction step wrote only to the legacy {@code policies} table, so
- * the generic {@code entity} + {@code fact} tables were populated once by the V6
- * backfill and then went stale. This service closes that gap: every extraction now also
- * lands in the vault, which is what the wiki compiles from.
- *
- * <p>Re-extracting the same document is a no-op: a fact that already exists for this
- * document, entity and key with the same value is not written twice. A genuinely
- * different value supersedes the older fact instead of overwriting it (ADR-019), so the
- * history stays intact.
+ * <p>Four outcomes are possible for each field, and the difference matters:
+ * <ul>
+ *   <li><b>Same document, same value</b> — nothing to do; re-extraction is idempotent.</li>
+ *   <li><b>Another document, same value</b> — the fact is confirmed, not duplicated:
+ *       confidence rises and {@code lastConfirmedAt} moves (ADR-020, non-conflict).</li>
+ *   <li><b>Different value, no temporal overlap</b> — normal evolution; the older fact is
+ *       closed with {@code validTo} and {@code supersededBy} (ADR-019).</li>
+ *   <li><b>Different value, overlapping validity</b> — a contradiction; both facts stay open
+ *       with capped confidence and a {@link ClaimConflict} is queued for a human (ADR-020).</li>
+ * </ul>
  */
 @Slf4j
 @Service
@@ -47,14 +49,27 @@ public class FactIngestionService {
     /** Base confidence for a schema-guided LLM extraction (ADR-021). */
     static final BigDecimal LLM_CONFIDENCE = new BigDecimal("0.75");
 
-    /** Fact value type for monetary amounts (ADR-017). */
-    static final String MONEY_TYPE = "MONEY";
+    /** Boost when a second document states the same value (ADR-021). */
+    static final BigDecimal CONFIRMATION_BOOST = new BigDecimal("0.03");
+
+    /** Confidence ceiling for a confirmed fact (ADR-021). */
+    static final BigDecimal MAX_CONFIDENCE = new BigDecimal("0.99");
 
     /** ISO currency assumed for policy amounts until the schema carries currency. */
     static final String DEFAULT_CURRENCY = "INR";
 
+    /** Fact value type for monetary amounts (ADR-017). */
+    static final String MONEY_TYPE = "MONEY";
+
+    /** Fact value type for dates (ADR-017). */
+    static final String DATE_TYPE = "DATE";
+
+    /** Fact value type for plain text (ADR-017). */
+    static final String STRING_TYPE = "STRING";
+
     private final FactService factService;
     private final FactRepository factRepository;
+    private final ConflictService conflictService;
     private final Clock clock;
 
     /**
@@ -62,11 +77,14 @@ public class FactIngestionService {
      *
      * @param factService the single write path for facts
      * @param factRepository reads used to detect duplicates and supersession
-     * @param clock clock for first-seen timestamps
+     * @param conflictService records contradictions for review (ADR-020)
+     * @param clock clock for first-seen and validity timestamps
      */
-    public FactIngestionService(FactService factService, FactRepository factRepository, Clock clock) {
+    public FactIngestionService(
+            FactService factService, FactRepository factRepository, ConflictService conflictService, Clock clock) {
         this.factService = factService;
         this.factRepository = factRepository;
+        this.conflictService = conflictService;
         this.clock = clock;
     }
 
@@ -75,10 +93,13 @@ public class FactIngestionService {
      *
      * @param documentId the document the values were extracted from, used as provenance
      * @param policy the extracted policy
+     * @param sumInsured the sum insured, when the document states one
+     * @param maturityDate the maturity date, when the document states one
      * @return the vault entity the facts hang off
      */
     @Transactional
-    public VaultEntity recordPolicyFacts(Long documentId, Policy policy) {
+    public VaultEntity recordPolicyFacts(
+            Long documentId, Policy policy, BigDecimal sumInsured, LocalDate maturityDate) {
         Objects.requireNonNull(documentId, "documentId is required as fact provenance");
         Objects.requireNonNull(policy, "policy is required");
 
@@ -91,7 +112,9 @@ public class FactIngestionService {
         recordText(entity, documentId, "premiumFrequency", trimToNull(policy.getPremiumFrequency()));
         recordDate(entity, documentId, "effectiveDate", policy.getEffectiveDate());
         recordDate(entity, documentId, "expiryDate", policy.getExpiryDate());
+        recordDate(entity, documentId, "maturityDate", maturityDate);
         recordMoney(entity, documentId, "annualPremium", policy.getAnnualPremium());
+        recordMoney(entity, documentId, "sumInsured", sumInsured);
 
         log.debug("Recorded vault facts for {} from document {}", canonicalName, documentId);
         return entity;
@@ -106,24 +129,24 @@ public class FactIngestionService {
         if (value == null) {
             return;
         }
-        recordIfChanged(entity, documentId, key, "STRING", value, null, null);
+        recordIfChanged(entity, documentId, key, STRING_TYPE, value, null, null);
     }
 
     private void recordDate(VaultEntity entity, Long documentId, String key, LocalDate value) {
         if (value == null) {
             return;
         }
-        recordIfChanged(entity, documentId, key, "DATE", null, null, value);
+        recordIfChanged(entity, documentId, key, DATE_TYPE, null, null, value);
     }
 
     private void recordMoney(VaultEntity entity, Long documentId, String key, BigDecimal value) {
         if (value == null) {
             return;
         }
-        recordIfChanged(entity, documentId, key, "MONEY", null, value, null);
+        recordIfChanged(entity, documentId, key, MONEY_TYPE, null, value, null);
     }
 
-    // Writes a fact unless this document already contributed the same value for this key.
+    // Applies the four-outcome rule described in the class comment.
     private void recordIfChanged(
             VaultEntity entity,
             Long documentId,
@@ -132,15 +155,47 @@ public class FactIngestionService {
             String text,
             BigDecimal num,
             LocalDate date) {
-        String candidate = candidateValue(valueType, text, num, date);
+        String candidate = FactValues.candidate(valueType, text, num, date);
         List<Fact> current = factRepository.findByEntityIdAndFactKeyAndValidToIsNull(entity.getId(), key);
-        for (Fact existing : current) {
-            if (documentId.equals(existing.getSourceDocId()) && candidate.equals(canonicalValue(existing))) {
+
+        Fact alreadyAgreed = matchingFact(current, candidate);
+        if (alreadyAgreed != null) {
+            if (documentId.equals(alreadyAgreed.getSourceDocId())) {
                 log.debug("Fact {}.{} unchanged for document {} — not rewritten", entity.getId(), key, documentId);
-                return;
+            } else {
+                confirm(alreadyAgreed);
             }
+            return;
         }
 
+        Fact saved = factService.recordFact(buildFact(entity, documentId, key, valueType, text, num, date));
+        List<ClaimConflict> conflicts = conflictService.recordConflicts(saved, current);
+        if (conflicts.isEmpty()) {
+            supersede(current, saved);
+        } else {
+            log.warn(
+                    "Fact {}.{} is disputed; keeping {} open value(s) for review", entity.getId(), key, current.size());
+        }
+    }
+
+    // Returns the existing fact that already states this value, if any.
+    private static Fact matchingFact(List<Fact> current, String candidate) {
+        for (Fact existing : current) {
+            if (candidate.equals(FactValues.canonical(existing))) {
+                return existing;
+            }
+        }
+        return null;
+    }
+
+    private Fact buildFact(
+            VaultEntity entity,
+            Long documentId,
+            String key,
+            String valueType,
+            String text,
+            BigDecimal num,
+            LocalDate date) {
         Fact fact = new Fact();
         fact.setEntityId(entity.getId());
         fact.setFactKey(key);
@@ -155,18 +210,28 @@ public class FactIngestionService {
         fact.setExtractedBy("LLM");
         fact.setSourceDocId(documentId);
         fact.setFirstSeenAt(Instant.now(clock));
-        Fact saved = factService.recordFact(fact);
-
-        closeSupersededFacts(current, documentId, saved);
+        return fact;
     }
 
-    // An older value from a different document stops being current (ADR-019 rule 2).
-    private void closeSupersededFacts(List<Fact> current, Long documentId, Fact replacement) {
+    // A second document stating the same value is corroboration, not a new fact.
+    private void confirm(Fact existing) {
+        BigDecimal raised = existing.getConfidence() == null
+                ? LLM_CONFIDENCE
+                : existing.getConfidence().add(CONFIRMATION_BOOST);
+        existing.setConfidence(raised.min(MAX_CONFIDENCE));
+        existing.setLastConfirmedAt(Instant.now(clock));
+        factRepository.save(existing);
+        log.info(
+                "Fact {}.{} confirmed by a second source (confidence now {})",
+                existing.getEntityId(),
+                existing.getFactKey(),
+                existing.getConfidence());
+    }
+
+    // Normal evolution: the replaced values stop being current, but are never deleted.
+    private void supersede(List<Fact> current, Fact replacement) {
         LocalDate closedOn = LocalDate.now(clock).minusDays(1);
         for (Fact existing : current) {
-            if (documentId.equals(existing.getSourceDocId())) {
-                continue;
-            }
             existing.setValidTo(closedOn);
             existing.setSupersededBy(replacement.getId());
             factRepository.save(existing);
@@ -175,30 +240,8 @@ public class FactIngestionService {
                     existing.getEntityId(),
                     existing.getFactKey(),
                     replacement.getId(),
-                    canonicalValue(existing));
+                    FactValues.canonical(existing));
         }
-    }
-
-    private static String candidateValue(String valueType, String text, BigDecimal num, LocalDate date) {
-        return switch (valueType) {
-            case MONEY_TYPE, "NUMBER" ->
-                num == null ? "" : num.stripTrailingZeros().toPlainString();
-            case "DATE" -> date == null ? "" : date.toString();
-            default -> text == null ? "" : text;
-        };
-    }
-
-    private static String canonicalValue(Fact fact) {
-        String type = fact.getValueType() == null ? "" : fact.getValueType();
-        return switch (type) {
-            case MONEY_TYPE, "NUMBER" ->
-                fact.getValueNum() == null
-                        ? ""
-                        : fact.getValueNum().stripTrailingZeros().toPlainString();
-            case "DATE" ->
-                fact.getValueDate() == null ? "" : fact.getValueDate().toString();
-            default -> fact.getValueText() == null ? "" : fact.getValueText();
-        };
     }
 
     private static String trimToNull(String value) {

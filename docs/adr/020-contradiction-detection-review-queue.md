@@ -1,7 +1,9 @@
 # ADR-020: Contradiction Detection & Review Queue
 
 ## Status
-Proposed (2026-10-29)
+Accepted (2026-11-24) — increment 1 implemented: detection, confidence cap, review flag,
+dismissal on source deletion, and a resolve API. Deferred: the review-queue UI and the
+answer-time "disputed value" flag.
 
 ## Context
 With temporal facts (ADR-019), a contradiction has a precise meaning: two facts for the same entity + key whose validity intervals overlap and whose values differ. These must never be silently overwritten — the user must see and resolve them.
@@ -54,6 +56,37 @@ Runs as part of the extraction commit, in the same transaction. For each new fac
 | Reject conflicting fact | Loses information; source may be more authoritative |
 | Auto-resolve Tier 2 by confidence | Confidence is heuristic; not safe for exact values |
 | Ask LLM to arbitrate | Non-deterministic; the user is the authority |
+
+## Implementation notes (increment 1, 2026-12-14)
+
+**Detection** lives in `ConflictService.recordConflicts`, called by `FactIngestionService`
+for every fact it writes. A pair is a conflict when the values differ, the sources differ,
+and the validity intervals overlap (`temporallyOverlaps`). Two unbounded facts always
+overlap, which is the common case for extracted facts — and exactly why a changed value is
+confirmed rather than assumed.
+
+**Four outcomes, one place.** `FactIngestionService` classifies each field:
+| Situation | Outcome |
+|---|---|
+| same document, same value | nothing (idempotent) |
+| another document, same value | confirmed: confidence +0.03, `last_confirmed_at` set |
+| different value, no overlap | superseded: `valid_to` + `superseded_by` |
+| different value, overlap | **conflict**: both stay open, both capped at 0.50 |
+
+**Capping** happens on both sides, so a disputed value is visibly hedged wherever it
+appears — in a page row, in a templated answer, in the chat.
+
+**Review flag.** `WikiCompilerService` sets `needsReview` when an entity has an open
+conflict, alongside the low-confidence rule from ADR-021. The page therefore stops
+presenting a disputed value as settled even before a human resolves it.
+
+**Resolution** is `ConflictService.resolve(conflictId, resolution, note)` with
+RESOLVED_A / RESOLVED_B / RESOLVED_CUSTOM / DISMISSED. Picking a side promotes the winner
+(confidence 0.95, CONFIRMED) and closes the loser with `valid_to` — never deletes it.
+No UI yet: the queue is queried through `ClaimConflictRepository.findByStatusOrderByCreatedAtAsc`.
+
+**Not a conflict, by design:** no temporal overlap (evolution), or the same value from a
+second source (corroboration).
 
 ## Related
 ADR-016 (Tier 2 authority), ADR-019 (temporal), ADR-021 (confidence), ADR-024 (corrections), ADR-025 (telemetry)

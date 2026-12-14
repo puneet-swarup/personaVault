@@ -58,6 +58,7 @@ public class WikiCompilerService {
     private final WikiPageValidator validator;
     private final WikiIndexBuilder indexBuilder;
     private final WikiFileStore fileStore;
+    private final ConflictService conflictService;
     private final Clock clock;
 
     /**
@@ -71,6 +72,7 @@ public class WikiCompilerService {
      * @param validator provenance validator
      * @param indexBuilder index.md generator
      * @param fileStore markdown file store
+     * @param conflictService supplies the open-dispute flag (ADR-020)
      * @param clock clock for compile timestamps
      */
     public WikiCompilerService(
@@ -82,6 +84,7 @@ public class WikiCompilerService {
             WikiPageValidator validator,
             WikiIndexBuilder indexBuilder,
             WikiFileStore fileStore,
+            ConflictService conflictService,
             Clock clock) {
         this.entityRepository = entityRepository;
         this.factRepository = factRepository;
@@ -91,6 +94,7 @@ public class WikiCompilerService {
         this.validator = validator;
         this.indexBuilder = indexBuilder;
         this.fileStore = fileStore;
+        this.conflictService = conflictService;
         this.clock = clock;
     }
 
@@ -130,7 +134,7 @@ public class WikiCompilerService {
                 WikiPageType.ENTITY,
                 entity.getCanonicalName(),
                 entity.getEntityType() + ":" + entity.getCanonicalName(),
-                WikiMarkdownRenderer.needsReview(facts),
+                WikiMarkdownRenderer.needsReview(facts) || conflictService.hasOpenConflicts(entityId),
                 version,
                 now,
                 facts,
