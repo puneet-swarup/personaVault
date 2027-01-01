@@ -168,6 +168,14 @@ All configuration via environment variables (see .env.example):
 |DB_PASSWORD | personavault | Postgres password |
 |OLLAMA_CHAT_MODEL | llama3:8b | Ollama chat model name |
 
+## Session Log
+
+Every conversation that changes this repository is recorded in
+[`docs/sessions/`](docs/sessions/README.md): the prompts, the replies, the decisions and why
+they were made, and what was left open. Read
+[`docs/sessions/index.md`](docs/sessions/index.md) for the list; read a session file to see
+how a decision in `docs/adr/` was reached.
+
 ## Design Decisions
 All major architectural decisions are documented as ADR (Architecture Decision Records). Each ADR captures the context, decision, consequences, and rejected alternatives.
 
